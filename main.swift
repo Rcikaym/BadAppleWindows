@@ -70,10 +70,9 @@ func frameTiles(_ buffer: CVPixelBuffer, columns: Int, rows: Int) -> [Tile] {
 final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let clip = Bundle.main.url(forResource: "Bad Apple", withExtension: "mp4")
     private let controls = NSWindow(
-        contentRect: NSRect(x: 0, y: 0, width: 430, height: 104),
+        contentRect: NSRect(x: 0, y: 0, width: 430, height: 40),
         styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false
     )
-    private let status = NSTextField(labelWithString: "Ready")
     private lazy var playButton = NSButton(title: "Play Bad Apple", target: self, action: #selector(playOrPause))
     private lazy var stopButton = NSButton(title: "Stop", target: self, action: #selector(stop))
     private var visible: [Tile: NSWindow] = [:]
@@ -104,22 +103,16 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
         stopButton.isEnabled = false
         stopButton.keyEquivalent = "\u{1b}"
         playButton.keyEquivalent = "\r"
-        status.lineBreakMode = .byTruncatingMiddle
-        status.alignment = .center
 
         let buttons = NSStackView(views: [playButton, stopButton, open])
         buttons.spacing = 8
-        let stack = NSStackView(views: [buttons, status])
-        stack.orientation = .vertical
-        stack.spacing = 10
-        stack.translatesAutoresizingMaskIntoConstraints = false
+        buttons.translatesAutoresizingMaskIntoConstraints = false
         if let view = controls.contentView {
-            view.addSubview(stack)
+            view.addSubview(buttons)
             NSLayoutConstraint.activate([
-                stack.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-                stack.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-                stack.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -32),
-                status.widthAnchor.constraint(equalTo: stack.widthAnchor)
+                buttons.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                buttons.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+                buttons.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -32)
             ])
         }
 
@@ -129,13 +122,13 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
         controls.isRestorable = false
         controls.level = .floating
         if let screen = NSScreen.main?.visibleFrame {
-            controls.setFrameOrigin(NSPoint(x: screen.midX - controls.frame.width / 2, y: screen.minY + 12))
+            controls.setFrameOrigin(NSPoint(x: screen.midX - controls.frame.width / 2, y: screen.minY + 6))
         }
         lastURL = clip
         if clip == nil {
             playButton.title = "Play"
             playButton.isEnabled = false
-            status.stringValue = "Choose a local Bad Apple video to play."
+            controls.title = "Choose a local Bad Apple video to play."
         }
         controls.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -170,7 +163,7 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
             player.play()
         }
         playButton.title = paused ? "Resume" : "Pause"
-        status.stringValue = paused ? "Paused" : lastURL?.lastPathComponent ?? "Playing"
+        controls.title = paused ? "Paused" : lastURL?.lastPathComponent ?? "Playing"
     }
 
     private func play(_ url: URL) {
@@ -192,13 +185,13 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
         playButton.title = "Pause"
         playButton.isEnabled = true
         stopButton.isEnabled = true
-        status.stringValue = "Loading \(url.lastPathComponent)…"
+        controls.title = "Loading \(url.lastPathComponent)…"
         player.play()
     }
 
     @objc private func finished() {
         stop()
-        status.stringValue = "Playback finished."
+        controls.title = "Playback finished."
     }
 
     @objc private func stop() {
@@ -221,7 +214,7 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
         stopButton.isEnabled = false
         playButton.isEnabled = lastURL != nil
         playButton.title = lastURL == clip && clip != nil ? "Play Bad Apple" : "Play"
-        status.stringValue = "Ready"
+        controls.title = "Bad Apple Windows"
     }
 
     @objc private func draw() {
@@ -229,14 +222,14 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if item.status == .failed || player.status == .failed {
             let error = item.error ?? player.error
             stop()
-            status.stringValue = error?.localizedDescription ?? "This video could not be played."
+            controls.title = error?.localizedDescription ?? "This video could not be played."
             return
         }
         if !checkedTracks, item.status == .readyToPlay {
             checkedTracks = true
             guard item.tracks.contains(where: { $0.assetTrack?.mediaType == .video && $0.isEnabled }) else {
                 stop()
-                status.stringValue = "Choose a file with a video track."
+                controls.title = "Choose a file with a video track."
                 return
             }
         }
@@ -250,23 +243,20 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let height = CVPixelBufferGetHeight(buffer)
         guard width > 0, height > 0 else { return }
         let aspect = CGFloat(width) / CGFloat(height)
-        let area = screen.visibleFrame.insetBy(dx: 28, dy: 16)
-        let availableHeight = max(1, area.height - controls.frame.height - 12)
+        let area = screen.visibleFrame.insetBy(dx: 6, dy: 6)
+        let availableHeight = max(1, area.height - controls.frame.height - 6)
         let drawWidth = min(area.width, availableHeight * aspect)
         let drawHeight = drawWidth / aspect
         let bounds = CGRect(x: area.midX - drawWidth / 2, y: area.maxY - (availableHeight + drawHeight) / 2,
                             width: drawWidth, height: drawHeight).integral
-        // ponytail: trade fine detail for enough room to show the real AppKit title bar.
-        // For higher resolution, pack visible chrome into larger interior rectangles.
-        let columns = max(1, Int(bounds.width / 42))
-        let rows = max(1, Int(bounds.height / 42))
+        let columns = max(1, Int(bounds.width / 12))
+        let rows = max(1, Int(bounds.height / 12))
         let resized = stage != bounds
-        if stage.isEmpty { status.stringValue = lastURL?.lastPathComponent ?? "Playing" }
+        if stage.isEmpty { controls.title = lastURL?.lastPathComponent ?? "Playing" }
         stage = bounds
 
-        // ponytail: keep at most 128 native windows, even if that drops small details.
-        // For more detail, tune the rectangle packing before raising the WindowServer budget.
-        let desired = frameTiles(buffer, columns: columns, rows: rows).prefix(128)
+        // ponytail: cap the WindowServer load at 256 windows. Tune packing before raising the cap.
+        let desired = frameTiles(buffer, columns: columns, rows: rows).prefix(256)
         let wanted = Set(desired)
         let retired = visible.keys.filter { !wanted.contains($0) }.compactMap { visible.removeValue(forKey: $0) }
         var reusable = retired
@@ -278,7 +268,7 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
             let frame = tile.frame(in: stage, columns: columns, rows: rows)
             for kind: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
                 if let button = window.standardWindowButton(kind) {
-                    button.isHidden = button.frame.maxX + 6 > frame.width
+                    button.isHidden = button.frame.maxX + 6 > frame.width || button.frame.maxY + 6 > frame.height
                 }
             }
             window.setFrame(frame, display: true)
