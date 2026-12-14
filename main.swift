@@ -20,27 +20,28 @@ struct Tile: Hashable {
 }
 
 func tiles(columns: Int, rows: Int, lit: (Int, Int) -> Bool) -> [Tile] {
-    var finished: [Tile] = []
-    var active: [Range<Int>: Tile] = [:]
+    var mask = (0..<rows).flatMap { y in (0..<columns).map { x in lit(x, y) } }
+    var result: [Tile] = []
     for y in 0..<rows {
-        var next: [Range<Int>: Tile] = [:]
-        var x = 0
-        while x < columns {
-            guard lit(x, y) else {
-                x += 1
-                continue
+        for x in 0..<columns where mask[y * columns + x] {
+            var best = Tile(columns: x..<(x + 1), rows: y..<(y + 1))
+            var right = columns
+            // Pick the largest rectangle starting here so wide windows can extend into narrower rows.
+            for bottom in y..<rows {
+                var end = x
+                while end < right && mask[bottom * columns + end] { end += 1 }
+                right = end
+                if right == x { break }
+                let candidate = Tile(columns: x..<right, rows: y..<(bottom + 1))
+                if candidate.area >= best.area { best = candidate }
             }
-            let start = x
-            repeat { x += 1 } while x < columns && lit(x, y)
-            let run = start..<x
-            let top = active.removeValue(forKey: run)?.rows.lowerBound ?? y
-            next[run] = Tile(columns: run, rows: top..<(y + 1))
+            result.append(best)
+            for row in best.rows {
+                for column in best.columns { mask[row * columns + column] = false }
+            }
         }
-        finished.append(contentsOf: active.values)
-        active = next
     }
-    finished.append(contentsOf: active.values)
-    return finished.sorted {
+    return result.sorted {
         if $0.area != $1.area { return $0.area > $1.area }
         if $0.rows.lowerBound != $1.rows.lowerBound { return $0.rows.lowerBound < $1.rows.lowerBound }
         return $0.columns.lowerBound < $1.columns.lowerBound
@@ -75,7 +76,6 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private let status = NSTextField(labelWithString: "Ready")
     private lazy var playButton = NSButton(title: "Play Bad Apple", target: self, action: #selector(playOrPause))
     private lazy var stopButton = NSButton(title: "Stop", target: self, action: #selector(stop))
-    private lazy var backdrop = surface(color: NSColor(white: 0.035, alpha: 1))
     private var visible: [Tile: NSWindow] = [:]
     private var spare: [NSWindow] = []
     private var stage = CGRect.zero
@@ -212,10 +212,7 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
         player = nil
         paused = false
         checkedTracks = false
-        if !stage.isEmpty {
-            backdrop.orderOut(nil)
-            stage = .zero
-        }
+        stage = .zero
         for window in visible.values {
             window.orderOut(nil)
             spare.append(window)
@@ -253,26 +250,19 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let height = CVPixelBufferGetHeight(buffer)
         guard width > 0, height > 0 else { return }
         let aspect = CGFloat(width) / CGFloat(height)
-        let columns = max(1, Int((80 * min(aspect, 1)).rounded()))
-        let rows = max(1, Int((80 / max(aspect, 1)).rounded()))
         let area = screen.visibleFrame.insetBy(dx: 28, dy: 16)
         let availableHeight = max(1, area.height - controls.frame.height - 12)
         let drawWidth = min(area.width, availableHeight * aspect)
         let drawHeight = drawWidth / aspect
         let bounds = CGRect(x: area.midX - drawWidth / 2, y: area.maxY - (availableHeight + drawHeight) / 2,
                             width: drawWidth, height: drawHeight).integral
-        if stage != bounds {
-            let firstFrame = stage.isEmpty
-            stage = bounds
-            backdrop.setFrame(stage, display: true)
-            if firstFrame {
-                backdrop.orderFront(nil)
-                status.stringValue = lastURL?.lastPathComponent ?? "Playing"
-            }
-            for (tile, window) in visible {
-                window.setFrame(tile.frame(in: stage, columns: columns, rows: rows), display: false)
-            }
-        }
+        // ponytail: trade fine detail for enough room to show the real AppKit title bar.
+        // For higher resolution, pack visible chrome into larger interior rectangles.
+        let columns = max(1, Int(bounds.width / 42))
+        let rows = max(1, Int(bounds.height / 42))
+        let resized = stage != bounds
+        if stage.isEmpty { status.stringValue = lastURL?.lastPathComponent ?? "Playing" }
+        stage = bounds
 
         // ponytail: keep at most 128 native windows, even if that drops small details.
         // For more detail, tune the rectangle packing before raising the WindowServer budget.
@@ -280,11 +270,19 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let wanted = Set(desired)
         let retired = visible.keys.filter { !wanted.contains($0) }.compactMap { visible.removeValue(forKey: $0) }
         var reusable = retired
-        for tile in desired where visible[tile] == nil {
-            let reused = reusable.popLast()
-            let window = reused ?? spare.popLast() ?? surface(color: NSColor(white: 0.95, alpha: 1), outlined: true)
-            window.setFrame(tile.frame(in: stage, columns: columns, rows: rows), display: true)
-            if reused == nil { window.order(.above, relativeTo: backdrop.windowNumber) }
+        for tile in desired {
+            let existing = visible[tile]
+            if existing != nil && !resized { continue }
+            let retained = existing ?? reusable.popLast()
+            let window = retained ?? spare.popLast() ?? makeTileWindow()
+            let frame = tile.frame(in: stage, columns: columns, rows: rows)
+            for kind: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+                if let button = window.standardWindowButton(kind) {
+                    button.isHidden = button.frame.maxX + 6 > frame.width
+                }
+            }
+            window.setFrame(frame, display: true)
+            if retained == nil { window.orderFront(nil) }
             visible[tile] = window
         }
         for window in reusable {
@@ -293,21 +291,21 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
     }
 
-    private func surface(color: NSColor, outlined: Bool = false) -> NSWindow {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1),
-                              styleMask: .borderless, backing: .buffered, defer: true)
+    private func makeTileWindow() -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 50),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: true)
+        window.appearance = NSAppearance(named: .aqua)
+        window.titleVisibility = .hidden
+        window.toolbarStyle = .expanded
+        window.isMovable = false
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.isExcludedFromWindowsMenu = true
         window.animationBehavior = .none
         window.ignoresMouseEvents = true
         window.hasShadow = false
-        window.backgroundColor = color
-        if outlined, let view = window.contentView {
-            view.wantsLayer = true
-            view.layer?.borderWidth = 1
-            view.layer?.borderColor = NSColor(white: 0.55, alpha: 1).cgColor
-        }
+        window.backgroundColor = NSColor(white: 0.98, alpha: 1)
         return window
     }
 }
@@ -334,7 +332,15 @@ func selfTest() {
     precondition(frameTiles(buffer, columns: 3, rows: 3) == expected)
     precondition(expected[0].frame(in: CGRect(x: 8, y: 10, width: 30, height: 60), columns: 3, rows: 3)
                  == CGRect(x: 8, y: 30, width: 20, height: 40))
-    print("Mask, rectangle merging and AppKit coordinates passed.")
+    let stepped = tiles(columns: 4, rows: 3) { x, y in x < 4 - y }
+    precondition(stepped.first == Tile(columns: 0..<2, rows: 0..<3))
+    for y in 0..<3 {
+        for x in 0..<4 {
+            let coverage = stepped.filter { $0.columns.contains(x) && $0.rows.contains(y) }.count
+            precondition(coverage == (x < 4 - y ? 1 : 0))
+        }
+    }
+    print("Mask, rectangle packing and AppKit coordinates passed.")
 }
 
 if CommandLine.arguments.contains("--self-test") {

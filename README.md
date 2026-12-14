@@ -1,6 +1,6 @@
 # Bad Apple Windows
 
-Open **Bad Apple Windows.app**, then click **Play Bad Apple**. Each light rectangle is a real macOS window. The app plays the soundtrack and uses the same playback clock to select video frames.
+Open **Bad Apple Windows.app**, then click **Play Bad Apple**. Each piece is a real macOS window with a native title bar. The dark parts of the video leave your desktop visible. The app plays the soundtrack and uses the same playback clock to select video frames.
 
 Use **Pause** or **Resume** to keep your place. **Stop**, Escape, or Command–period clears the stage. **Open Video…** lets you play a local landscape MP4 or MOV.
 
