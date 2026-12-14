@@ -66,6 +66,13 @@ func frameTiles(_ buffer: CVPixelBuffer, columns: Int, rows: Int) -> [Tile] {
     }
 }
 
+final class TileWindow: NSWindow {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        // Playback already places each tile inside the selected screen, including the menu-bar area.
+        frameRect
+    }
+}
+
 @MainActor
 final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let clip = Bundle.main.url(forResource: "Bad Apple", withExtension: "mp4")
@@ -78,6 +85,7 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var visible: [Tile: NSWindow] = [:]
     private var spare: [NSWindow] = []
     private var stage = CGRect.zero
+    private var playbackKeyMonitor: Any?
     private var player: AVPlayer?
     private var output: AVPlayerItemVideoOutput?
     private var clock: Timer?
@@ -95,13 +103,26 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let playback = NSMenuItem()
         playback.submenu = NSMenu(title: "Playback")
         playback.submenu?.addItem(withTitle: "Open Video…", action: #selector(openVideo), keyEquivalent: "o").target = self
+        if let pause = playback.submenu?.addItem(withTitle: "Play / Pause", action: #selector(playOrPause), keyEquivalent: " ") {
+            pause.target = self
+            pause.keyEquivalentModifierMask = []
+        }
         playback.submenu?.addItem(withTitle: "Stop", action: #selector(stop), keyEquivalent: ".").target = self
         menus.addItem(playback)
         NSApp.mainMenu = menus
 
         let open = NSButton(title: "Open Video…", target: self, action: #selector(openVideo))
         stopButton.isEnabled = false
-        stopButton.keyEquivalent = "\u{1b}"
+        playbackKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.player != nil, self.controls.attachedSheet == nil,
+                  event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else { return event }
+            switch event.charactersIgnoringModifiers {
+            case "\u{1b}": self.stop()
+            case " ": self.playOrPause()
+            default: return event
+            }
+            return nil
+        }
         playButton.keyEquivalent = "\r"
 
         let buttons = NSStackView(views: [playButton, stopButton, open])
@@ -139,6 +160,7 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
     func windowWillMiniaturize(_ notification: Notification) { stop() }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let playbackKeyMonitor { NSEvent.removeMonitor(playbackKeyMonitor) }
         stop()
     }
 
@@ -146,8 +168,14 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let picker = NSOpenPanel()
         picker.allowedContentTypes = [.movie]
         picker.allowsMultipleSelection = false
+        let wasPlaying = player != nil && !paused
+        if wasPlaying { playOrPause() }
         picker.beginSheetModal(for: controls) { [weak self] response in
-            if response == .OK, let url = picker.url { self?.play(url) }
+            if response == .OK, let url = picker.url {
+                self?.play(url)
+            } else if wasPlaying, self?.paused == true {
+                self?.playOrPause()
+            }
         }
     }
 
@@ -159,8 +187,10 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
         paused.toggle()
         if paused {
             player.pause()
+            controls.makeKeyAndOrderFront(nil)
         } else {
             player.play()
+            if !stage.isEmpty { controls.orderOut(nil) }
         }
         playButton.title = paused ? "Resume" : "Pause"
         controls.title = paused ? "Paused" : lastURL?.lastPathComponent ?? "Playing"
@@ -177,7 +207,7 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
         self.player = player
         self.output = output
         // Poll the player timebase. If the WindowServer falls behind, the next update uses the current audio time.
-        let clock = Timer(timeInterval: 1.0 / 30, target: self, selector: #selector(draw), userInfo: nil, repeats: true)
+        let clock = Timer(timeInterval: 1.0 / 20, target: self, selector: #selector(draw), userInfo: nil, repeats: true)
         clock.tolerance = 0.002
         RunLoop.main.add(clock, forMode: .common)
         self.clock = clock
@@ -205,7 +235,11 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
         player = nil
         paused = false
         checkedTracks = false
-        stage = .zero
+        if !stage.isEmpty {
+            NSApp.presentationOptions = []
+            if !controls.isVisible { controls.makeKeyAndOrderFront(nil) }
+            stage = .zero
+        }
         for window in visible.values {
             window.orderOut(nil)
             spare.append(window)
@@ -236,27 +270,23 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
         guard !paused else { return }
         let time = output.itemTime(forHostTime: CACurrentMediaTime())
         guard time.isValid, output.hasNewPixelBuffer(forItemTime: time),
-              let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil),
-              let screen = controls.screen ?? NSScreen.main else { return }
+              let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else { return }
 
-        let width = CVPixelBufferGetWidth(buffer)
-        let height = CVPixelBufferGetHeight(buffer)
-        guard width > 0, height > 0 else { return }
-        let aspect = CGFloat(width) / CGFloat(height)
-        let area = screen.visibleFrame.insetBy(dx: 6, dy: 6)
-        let availableHeight = max(1, area.height - controls.frame.height - 6)
-        let drawWidth = min(area.width, availableHeight * aspect)
-        let drawHeight = drawWidth / aspect
-        let bounds = CGRect(x: area.midX - drawWidth / 2, y: area.maxY - (availableHeight + drawHeight) / 2,
-                            width: drawWidth, height: drawHeight).integral
-        let columns = max(1, Int(bounds.width / 12))
-        let rows = max(1, Int(bounds.height / 12))
+        let controlCenter = CGPoint(x: controls.frame.midX, y: controls.frame.midY)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(controlCenter) }) ?? NSScreen.main else { return }
+        let bounds = screen.frame
+        let columns = max(1, Int(bounds.width / 16))
+        let rows = max(1, Int(bounds.height / 16))
         let resized = stage != bounds
-        if stage.isEmpty { controls.title = lastURL?.lastPathComponent ?? "Playing" }
+        if stage.isEmpty {
+            NSApp.presentationOptions = [.autoHideMenuBar, .autoHideDock]
+            controls.orderOut(nil)
+        }
         stage = bounds
 
-        // ponytail: cap the WindowServer load at 256 windows. Tune packing before raising the cap.
-        let desired = frameTiles(buffer, columns: columns, rows: rows).prefix(256)
+        // ponytail: keep the desktop responsive by capping native windows at 80.
+        // Pack more of the mask into each window before raising this cap.
+        let desired = frameTiles(buffer, columns: columns, rows: rows).prefix(80)
         let wanted = Set(desired)
         let retired = visible.keys.filter { !wanted.contains($0) }.compactMap { visible.removeValue(forKey: $0) }
         var reusable = retired
@@ -282,7 +312,7 @@ final class PlayerController: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func makeTileWindow() -> NSWindow {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 50),
+        let window = TileWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 50),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: true)
         window.appearance = NSAppearance(named: .aqua)
