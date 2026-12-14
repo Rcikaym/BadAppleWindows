@@ -11,6 +11,7 @@ MACOSX_DEPLOYMENT_TARGET=14.0 swiftc -module-cache-path "${TMPDIR:-/tmp}/bad-app
 
 mkdir -p "$app/Contents/"{MacOS,Resources}
 cp Info.plist "$app/Contents/Info.plist"
+cp AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 mv "$build/BadAppleWindows" "$app/Contents/MacOS/BadAppleWindows"
 if [[ -f "Bad Apple.mp4" ]]; then
     cp -c "Bad Apple.mp4" "$app/Contents/Resources/Bad Apple.mp4" ||
